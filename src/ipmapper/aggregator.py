@@ -61,7 +61,7 @@ class PrefixAggregator:
                     for prefix in prefixes:
                         aggregated_pairs.append((prefix, cc))
 
-        aggregated_pairs.sort(key=lambda x: (str(type(x[0])), x[0].network_address))
+        aggregated_pairs.sort(key=lambda x: (x[0].version, int(x[0].network_address)))
 
         reduction = (
             100 * (1 - len(aggregated_pairs) / original_count)

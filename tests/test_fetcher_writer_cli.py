@@ -86,7 +86,7 @@ def test_output_writer_csv_mmdb_and_metadata(tmp_path):
     files_info.update(mmdb_info)
 
     meta = writer.write_metadata({"download_timestamp": "2026-01-01T00:00:00Z", "sources": {}}, files_info)
-    assert meta["version"] == "1.3.0"
+    assert meta["version"] == "2.0.0"
     assert (tmp_path / "metadata.json").exists()
 
 

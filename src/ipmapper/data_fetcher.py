@@ -3,6 +3,7 @@
 import hashlib
 import json
 import shutil
+import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
 from pathlib import Path
@@ -38,6 +39,8 @@ RIR_SOURCES = {
     ],
 }
 
+MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024  # 100 MiB safety cap per RIR file
+
 
 def calculate_sha256(filepath):
     """Calculate SHA256 hash of a file."""
@@ -56,7 +59,7 @@ class DataFetcher:
     TIMEOUT = (10, 60)
     MAX_WORKERS = 5
     CHUNK_SIZE = 16384
-    USER_AGENT = "ipmapper/1.3.0 (+https://github.com/anxkhn/IPMapper)"
+    USER_AGENT = "ipmapper/2.0.0 (+https://github.com/anxkhn/IPMapper)"
 
     def __init__(self, data_dir=None):
         if data_dir is None:
@@ -83,53 +86,33 @@ class DataFetcher:
         session.mount("http://", adapter)
         return session
 
-    def _download_file(self, session, url, filepath, description=None, resume=True):
-        """Download a file atomically with progress bar, retry, and resume support."""
-        part_path = filepath.with_name(filepath.name + ".part")
-        resume_header = {}
-        mode = "wb"
-        existing_size = 0
-
-        if not resume and part_path.exists():
-            part_path.unlink()
-
-        if resume and part_path.exists():
-            existing_size = part_path.stat().st_size
-            if existing_size > 0:
-                resume_header = {"Range": f"bytes={existing_size}-"}
-                mode = "ab"
+    def _download_file(self, session, url, filepath: Path, description=None, resume=False):
+        """Download a file atomically into an unpredictable temp file with size cap."""
+        with tempfile.NamedTemporaryFile(
+            dir=filepath.parent, prefix=".dl-", suffix=".part", delete=False
+        ) as tmp:
+            part_path = Path(tmp.name)
 
         try:
             with session.get(
                 url,
                 stream=True,
-                headers=resume_header,
+                headers={},
                 timeout=self.TIMEOUT,
                 verify=True,
             ) as response:
-                if response.status_code == 416 and part_path.exists():
-                    part_path.replace(filepath)
-                    return True
-
-                if response.status_code == 206:
-                    total_size = existing_size + int(
-                        response.headers.get("content-length", 0)
-                    )
-                elif response.status_code == 200:
-                    existing_size = 0
-                    mode = "wb"
-                    total_size = int(response.headers.get("content-length", 0))
-                else:
-                    response.raise_for_status()
-                    total_size = 0
+                response.raise_for_status()
+                total_size = int(response.headers.get("content-length", 0) or 0)
+                if total_size > MAX_DOWNLOAD_BYTES:
+                    raise requests.exceptions.RequestException("Remote file exceeds size cap")
 
                 desc = description or f"Downloading {filepath.name}"
+                written = 0
                 with (
-                    open(part_path, mode) as f,
+                    open(part_path, "wb") as f,
                     tqdm(
                         desc=desc,
                         total=total_size or None,
-                        initial=existing_size,
                         unit="B",
                         unit_scale=True,
                         unit_divisor=1024,
@@ -137,19 +120,27 @@ class DataFetcher:
                 ):
                     for chunk in response.iter_content(chunk_size=self.CHUNK_SIZE):
                         if chunk:
+                            written += len(chunk)
+                            if written > MAX_DOWNLOAD_BYTES:
+                                raise requests.exceptions.RequestException(
+                                    "Downloaded bytes exceeded safety cap"
+                                )
                             f.write(chunk)
                             pbar.update(len(chunk))
+
+            if written == 0:
+                raise requests.exceptions.RequestException("Empty response from RIR server")
 
             part_path.replace(filepath)
             return True
 
-        except requests.exceptions.RequestException:
-            if part_path.exists() and mode == "wb":
+        except Exception:
+            if part_path.exists():
                 part_path.unlink()
             raise
 
-    def _download_single(self, rir_name, urls, filepath, force=False):
-        """Download a single RIR file with fallback support using a dedicated session."""
+    def _download_single(self, rir_name, urls, filepath: Path, force=False):
+        """Download a single RIR file with mirror fallback using a dedicated session."""
         if not force and filepath.exists() and filepath.stat().st_size > 0:
             return {
                 "rir": rir_name,
@@ -157,10 +148,6 @@ class DataFetcher:
                 "url": urls[0],
                 "message": rir_name.upper() + " data already exists",
             }
-
-        part_path = filepath.with_name(filepath.name + ".part")
-        if force and part_path.exists():
-            part_path.unlink()
 
         session = self._create_session()
         last_error = None
@@ -172,13 +159,10 @@ class DataFetcher:
                         try_url,
                         filepath,
                         "Downloading " + rir_name.upper(),
-                        resume=not force,
                     )
                     return {"rir": rir_name, "status": "success", "url": try_url}
                 except requests.exceptions.RequestException as e:
                     last_error = e
-                    if part_path.exists():
-                        part_path.unlink()
                     continue
         finally:
             session.close()
@@ -190,24 +174,14 @@ class DataFetcher:
         }
 
     def download_rir_data(self, force=False):
-        """Download all RIR delegated files in parallel.
-
-        Args:
-            force: Force re-download even if files exist
-
-        Returns:
-            dict: Metadata about downloaded files
-        """
+        """Download all RIR delegated files in parallel."""
         metadata = {
-            "download_timestamp": datetime.now(UTC)
-            .isoformat()
-            .replace("+00:00", "Z"),
+            "download_timestamp": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
             "sources": {},
             "files": {},
         }
 
         print("Downloading RIR delegated files...")
-
         results = {}
 
         with ThreadPoolExecutor(max_workers=self.MAX_WORKERS) as executor:
@@ -224,13 +198,10 @@ class DataFetcher:
                 try:
                     result = future.result()
                     results[rir_name] = result
-
                     if result["status"] == "skipped":
                         print("\n" + result["message"] + ", skipping...")
                     elif result["status"] == "failed":
-                        print(
-                            "\nFailed to download " + rir_name.upper() + ", skipping..."
-                        )
+                        print("\nFailed to download " + rir_name.upper() + ", skipping...")
                 except requests.exceptions.RequestException as e:
                     print("\nError downloading " + rir_name.upper() + ": " + str(e))
                     results[rir_name] = {
@@ -254,28 +225,29 @@ class DataFetcher:
                 "file_size": file_size,
                 "sha256": file_hash,
             }
-
-            hash_preview = file_hash[:16]
-            print(
-                f"  {rir_name.upper()}: {file_size:,} bytes (SHA256: {hash_preview}...)"
-            )
+            print(f"  {rir_name.upper()}: {file_size:,} bytes (SHA256: {file_hash[:16]}...)")
 
         if not metadata["sources"]:
             raise RuntimeError("Failed to download any RIR data files.")
 
         metadata_file = self.data_dir / "download_metadata.json"
-        tmp_meta = metadata_file.with_suffix(".json.tmp")
-        with open(tmp_meta, "w", encoding="utf-8") as f:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=self.data_dir,
+            prefix=".dlmeta-",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_meta = Path(f.name)
             json.dump(metadata, f, indent=2)
         tmp_meta.replace(metadata_file)
 
         print("\nRIR data download complete")
         print("Data stored in: " + str(self.data_dir))
-
         return metadata
 
     def get_data_files(self):
-        """Get paths to all downloaded RIR files."""
         files = {}
         for rir_name in RIR_SOURCES:
             filepath = self.raw_dir / f"delegated-{rir_name}-extended-latest"
@@ -284,12 +256,9 @@ class DataFetcher:
         return files
 
     def is_data_available(self):
-        """Check if all RIR data files are available."""
-        files = self.get_data_files()
-        return len(files) == len(RIR_SOURCES)
+        return len(self.get_data_files()) == len(RIR_SOURCES)
 
     def get_metadata(self):
-        """Get download metadata if available."""
         metadata_file = self.data_dir / "download_metadata.json"
         if metadata_file.exists():
             with open(metadata_file, encoding="utf-8") as f:
@@ -297,7 +266,6 @@ class DataFetcher:
         return None
 
     def cleanup_raw_data(self):
-        """Remove raw data directory to save space."""
         if self.raw_dir.exists():
             try:
                 shutil.rmtree(self.raw_dir)

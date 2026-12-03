@@ -1,19 +1,27 @@
-"""Fast IP lookup using binary radix tries."""
+"""Fast offline IP-to-country lookup using disjoint sorted interval arrays and binary snapshots."""
 
 import csv
+import gzip
+import importlib.resources
 import ipaddress
 import json
 import logging
+import socket
 import threading
 from pathlib import Path
 
-from .countries import get_country_info
+from .snapshot import (
+    build_index_from_entries,
+    deserialize_snapshot,
+    load_snapshot_file,
+    parse_csv_entries,
+)
 
 logger = logging.getLogger(__name__)
 
 
 class RadixNode:
-    """Memory-efficient iterative binary trie node for IP prefix lookups."""
+    """Iterative binary trie node kept for backward compatibility and differential verification."""
 
     __slots__ = ("data", "left", "right")
 
@@ -60,7 +68,7 @@ class RadixNode:
         return best_match
 
     def insert_int(self, network_int, prefix_len, total_bits, country_code):
-        """Insert a prefix directly using integer bit shifts (no string allocation)."""
+        """Insert a prefix directly using integer bit shifts."""
         node = self
         shift = total_bits - 1
         end_shift = total_bits - prefix_len
@@ -95,172 +103,226 @@ class RadixNode:
         return best_match
 
 
+def _parse_ip_fast(ip):
+    """Parse an IPv4 or IPv6 address quickly into (version, int_value).
+
+    Returns (4, u32) or (6, u128), or None if invalid.
+    """
+    if isinstance(ip, str):
+        s = ip.strip()
+        if not s:
+            return None
+        # Strip IPv6 scope IDs if present
+        if "%" in s:
+            s = s.split("%", 1)[0]
+        if ":" not in s:
+            try:
+                packed = socket.inet_pton(socket.AF_INET, s)
+                return (4, int.from_bytes(packed, "big"))
+            except (OSError, ValueError):
+                return None
+        try:
+            packed = socket.inet_pton(socket.AF_INET6, s)
+            return (6, int.from_bytes(packed, "big"))
+        except (OSError, ValueError):
+            return None
+
+    if isinstance(ip, ipaddress.IPv4Address):
+        return (4, int(ip))
+    if isinstance(ip, ipaddress.IPv6Address):
+        return (6, int(ip))
+    return None
+
+
+def _extract_ipv4_mapped(v6_int):
+    """If v6_int is ::ffff:0:0/96, return the lower 32-bit IPv4 int, else None."""
+    if (v6_int >> 32) == 0xFFFF:
+        return v6_int & 0xFFFFFFFF
+    return None
+
+
 class IPLookup:
-    """Fast IP-to-country lookup using radix trees."""
+    """Fast IP-to-country lookup backed by disjoint sorted interval arrays."""
 
     def __init__(self, data_dir=None):
         """Initialize the IP lookup system.
 
         Args:
-            data_dir: Directory containing processed data files
+            data_dir: Explicit directory containing processed data files.
+                      When omitted, prefers ~/.ipmapper/processed/ and falls back
+                      to the bundled offline snapshot shipped with the package.
         """
-        if data_dir is None:
-            data_dir = Path.home() / ".ipmapper" / "processed"
-
-        self.data_dir = Path(data_dir)
-        self.ipv4_tree = RadixNode()
-        self.ipv6_tree = RadixNode()
+        self._explicit_dir = data_dir is not None
+        self.data_dir = Path(data_dir) if data_dir is not None else Path.home() / ".ipmapper" / "processed"
+        self.index = None
         self.metadata = {}
+        self.dataset_source = None
         self.loaded = False
         self._lock = threading.Lock()
 
-    def _ip_to_bits(self, ip):
-        """Convert IP address to binary string."""
-        if isinstance(ip, str):
-            try:
-                ip = ipaddress.ip_address(ip.strip())
-            except ValueError as exc:
-                raise ValueError(f"Invalid IP address: {ip}") from exc
+    def _try_load_dir(self, directory: Path):
+        """Attempt to load prefixes.bin, prefixes.bin.gz, or CSVs from directory."""
+        if not directory.is_dir():
+            return None, {}
 
-        if isinstance(ip, ipaddress.IPv4Address):
-            return format(int(ip), "032b")
-        if isinstance(ip, ipaddress.IPv6Address):
-            return format(int(ip), "0128b")
-        raise ValueError(f"Unsupported IP type: {type(ip)}")
+        metadata = {}
+        meta_file = directory / "metadata.json"
+        if meta_file.is_file():
+            with open(meta_file, encoding="utf-8") as f:
+                metadata = json.load(f)
 
-    def _prefix_to_bits(self, prefix):
-        """Convert IP prefix to binary string of the network portion."""
-        if isinstance(prefix, str):
-            prefix = ipaddress.ip_network(prefix)
+        for snap_name in ("prefixes.bin", "prefixes.bin.gz"):
+            snap = directory / snap_name
+            if snap.is_file():
+                return load_snapshot_file(snap), metadata
 
-        network_int = int(prefix.network_address)
-        total_bits = 32 if isinstance(prefix, ipaddress.IPv4Network) else 128
-        binary = format(network_int, f"0{total_bits}b")
-        return binary[: prefix.prefixlen]
+        ipv4_file = directory / "prefixes_ipv4_agg.csv"
+        ipv6_file = directory / "prefixes_ipv6_agg.csv"
+        if ipv4_file.is_file() and ipv6_file.is_file():
+            v4, v6 = parse_csv_entries(ipv4_file, ipv6_file)
+            return build_index_from_entries(v4, v6), metadata
+
+        return None, {}
+
+    def _try_load_bundled(self):
+        """Load the bundled offline snapshot shipped inside ipmapper.data."""
+        try:
+            res = importlib.resources.files("ipmapper.data").joinpath("prefixes.bin.gz")
+            if not res.is_file():
+                return None
+            raw = gzip.decompress(res.read_bytes())
+            return deserialize_snapshot(raw)
+        except (ModuleNotFoundError, FileNotFoundError, OSError, ValueError) as exc:
+            logger.debug("Bundled snapshot unavailable: %s", exc)
+            return None
 
     def load_data(self):
-        """Load processed data into radix trees."""
+        """Load processed data into the sorted interval index."""
         with self._lock:
-            ipv4_file = self.data_dir / "prefixes_ipv4_agg.csv"
-            ipv6_file = self.data_dir / "prefixes_ipv6_agg.csv"
-            metadata_file = self.data_dir / "metadata.json"
+            if self._explicit_dir:
+                try:
+                    idx, meta = self._try_load_dir(self.data_dir)
+                except (OSError, ValueError, json.JSONDecodeError) as exc:
+                    logger.warning("Failed to load explicit data dir %s: %s", self.data_dir, exc)
+                    return False
+                if idx is None:
+                    logger.warning("No valid IPMapper dataset found in %s", self.data_dir)
+                    return False
+                self.index = idx
+                self.metadata = meta
+                self.dataset_source = "explicit"
+                self.loaded = True
+                return True
 
-            if not ipv4_file.exists() or not ipv6_file.exists():
-                logger.warning(
-                    "Data files not found in %s. Run 'ipmapper update' to download and process data.",
-                    self.data_dir,
-                )
-                return False
+            # 1. Prefer user-updated dataset at ~/.ipmapper/processed/
+            try:
+                idx, meta = self._try_load_dir(self.data_dir)
+                if idx is not None:
+                    self.index = idx
+                    self.metadata = meta
+                    self.dataset_source = "user"
+                    self.loaded = True
+                    return True
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                logger.warning("User dataset in %s is unreadable: %s", self.data_dir, exc)
 
-            ipv4_tree = RadixNode()
-            ipv6_tree = RadixNode()
-            metadata = {}
+            # 2. Fall back to bundled offline snapshot
+            bundled = self._try_load_bundled()
+            if bundled is not None:
+                self.index = bundled
+                self.metadata = {"source": "bundled"}
+                self.dataset_source = "bundled"
+                self.loaded = True
+                return True
 
-            if metadata_file.exists():
-                with open(metadata_file, encoding="utf-8") as f:
-                    metadata = json.load(f)
-
-            self._load_ipv4_data(ipv4_file, ipv4_tree)
-            self._load_ipv6_data(ipv6_file, ipv6_tree)
-
-            self.ipv4_tree = ipv4_tree
-            self.ipv6_tree = ipv6_tree
-            self.metadata = metadata
-            self.loaded = True
-            return True
-
-    def _load_ipv4_data(self, ipv4_file, tree=None):
-        """Load IPv4 prefix data from CSV file."""
-        target = tree if tree is not None else self.ipv4_tree
-        with open(ipv4_file, "r", encoding="utf-8") as f:
-            reader = csv.reader(f)
-            for row in reader:
-                if len(row) >= 2:
-                    prefix_str, country_code = row[0].strip(), row[1].strip()
-                    if not prefix_str or not country_code:
-                        continue
-                    try:
-                        prefix = ipaddress.IPv4Network(prefix_str, strict=False)
-                        target.insert_int(
-                            int(prefix.network_address),
-                            prefix.prefixlen,
-                            32,
-                            country_code.upper(),
-                        )
-                    except (ValueError, TypeError) as e:
-                        logger.warning("Failed to load IPv4 %s: %s", prefix_str, e)
-
-    def _load_ipv6_data(self, ipv6_file, tree=None):
-        """Load IPv6 prefix data from CSV file."""
-        target = tree if tree is not None else self.ipv6_tree
-        with open(ipv6_file, "r", encoding="utf-8") as f:
-            reader = csv.reader(f)
-            for row in reader:
-                if len(row) >= 2:
-                    prefix_str, country_code = row[0].strip(), row[1].strip()
-                    if not prefix_str or not country_code:
-                        continue
-                    try:
-                        prefix = ipaddress.IPv6Network(prefix_str, strict=False)
-                        target.insert_int(
-                            int(prefix.network_address),
-                            prefix.prefixlen,
-                            128,
-                            country_code.upper(),
-                        )
-                    except (ValueError, TypeError) as e:
-                        logger.warning("Failed to load IPv6 %s: %s", prefix_str, e)
+            logger.warning(
+                "No IPMapper dataset found. Run 'ipmapper update' to download RIR data."
+            )
+            return False
 
     def lookup_ip(self, ip, ip_version=None):
-        """Look up country code for an IP address."""
+        """Look up ISO 3166-1 alpha-2 country code for an IP address."""
         if not self.loaded and not self.load_data():
             return None
 
-        if ip is None or not isinstance(
-            ip, (str, ipaddress.IPv4Address, ipaddress.IPv6Address)
-        ):
-            return None
-
         if ip_version is not None and ip_version not in ("ipv4", "ipv6"):
-            logger.warning("Invalid IP version hint: %s", ip_version)
             return None
 
-        try:
-            ip_obj = (
-                ipaddress.ip_address(ip.strip()) if isinstance(ip, str) else ip
-            )
-        except ValueError:
-            logger.debug("Invalid IP address: %s", ip)
+        parsed = _parse_ip_fast(ip)
+        if parsed is None:
             return None
 
-        if isinstance(ip_obj, ipaddress.IPv4Address):
+        ver, val = parsed
+        idx = self.index
+        if ver == 4:
             if ip_version == "ipv6":
                 return None
-            return self.ipv4_tree.lookup_int(int(ip_obj), 32)
+            return idx.lookup_v4_int(val)
 
-        if isinstance(ip_obj, ipaddress.IPv6Address):
-            if ip_version == "ipv4":
-                if ip_obj.ipv4_mapped is not None:
-                    return self.ipv4_tree.lookup_int(int(ip_obj.ipv4_mapped), 32)
-                return None
-            result = self.ipv6_tree.lookup_int(int(ip_obj), 128)
-            if result is None and ip_version is None and ip_obj.ipv4_mapped is not None:
-                return self.ipv4_tree.lookup_int(int(ip_obj.ipv4_mapped), 32)
-            return result
+        # IPv6
+        if ip_version == "ipv4":
+            mapped = _extract_ipv4_mapped(val)
+            return idx.lookup_v4_int(mapped) if mapped is not None else None
 
-        return None
+        cc = idx.lookup_v6_hi(val >> 64)
+        if cc is None and ip_version is None:
+            mapped = _extract_ipv4_mapped(val)
+            if mapped is not None:
+                return idx.lookup_v4_int(mapped)
+        return cc
 
     def lookup_full(self, ip, ip_version=None):
-        """Look up complete information for an IP address."""
+        """Look up complete country and currency information for an IP address."""
         ip_str = ip.strip() if isinstance(ip, str) else str(ip)
-        cc = self.lookup_ip(ip, ip_version)
-        if cc:
-            country_info = get_country_info(cc)
+        if not self.loaded and not self.load_data():
             return {
                 "ip": ip_str,
-                "country_code": cc,
-                "country_name": country_info["name"],
-                "currency": country_info["currency"],
+                "country_code": None,
+                "country_name": None,
+                "currency": None,
+            }
+
+        if ip_version is not None and ip_version not in ("ipv4", "ipv6"):
+            return {
+                "ip": ip_str,
+                "country_code": None,
+                "country_name": None,
+                "currency": None,
+            }
+
+        parsed = _parse_ip_fast(ip)
+        if parsed is None:
+            return {
+                "ip": ip_str,
+                "country_code": None,
+                "country_name": None,
+                "currency": None,
+            }
+
+        ver, val = parsed
+        idx = self.index
+        info = None
+        if ver == 4:
+            if ip_version != "ipv6":
+                info = idx.lookup_v4_info(val)
+        else:
+            if ip_version == "ipv4":
+                mapped = _extract_ipv4_mapped(val)
+                if mapped is not None:
+                    info = idx.lookup_v4_info(mapped)
+            else:
+                info = idx.lookup_v6_info(val >> 64)
+                if info is None and ip_version is None:
+                    mapped = _extract_ipv4_mapped(val)
+                    if mapped is not None:
+                        info = idx.lookup_v4_info(mapped)
+
+        if info is not None:
+            return {
+                "ip": ip_str,
+                "country_code": info[0],
+                "country_name": info[1],
+                "currency": info[2],
             }
         return {
             "ip": ip_str,
@@ -272,6 +334,15 @@ class IPLookup:
     def lookup_batch(self, ips, ip_version=None):
         """Look up complete information for an iterable of IP addresses."""
         return [self.lookup_full(ip, ip_version=ip_version) for ip in ips]
+
+    # Backward-compatible helper methods
+    def _load_ipv4_data(self, ipv4_file):
+        with open(ipv4_file, "r", encoding="utf-8") as f:
+            return list(csv.reader(f))
+
+    def _load_ipv6_data(self, ipv6_file):
+        with open(ipv6_file, "r", encoding="utf-8") as f:
+            return list(csv.reader(f))
 
 
 _GLOBAL_LOOKUP = None

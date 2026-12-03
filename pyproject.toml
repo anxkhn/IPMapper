@@ -1,7 +1,7 @@
 [project]
 name = "ipmapper"
-version = "1.3.0"
-description = "Fast offline IP-to-country lookup using RIR data with country names and currency support"
+version = "2.0.0"
+description = "Fast offline IP-to-country lookup using RIR data with bundled air-gapped snapshot, binary interval index, and internal HTTP service"
 readme = "README.md"
 authors = [
     { name = "Anas Khan", email = "anxkhn28@gmail.com" }
@@ -11,11 +11,9 @@ dependencies = [
     "requests>=2.31.0",
     "click>=8.1.0",
     "tqdm>=4.65.0",
-    "mmdb_writer>=0.2.4",
-    "netaddr>=0.8.0",
 ]
 license = { text = "MIT" }
-keywords = ["ip", "geolocation", "country", "currency", "rir", "offline", "radix-tree"]
+keywords = ["ip", "geolocation", "country", "currency", "rir", "offline", "air-gapped", "radix-tree"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
@@ -31,6 +29,14 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
+mmdb = [
+    "mmdb_writer>=0.2.4",
+    "netaddr>=0.8.0",
+]
+full = [
+    "mmdb_writer>=0.2.4",
+    "netaddr>=0.8.0",
+]
 dev = [
     "pytest>=8.0.0",
     "ruff>=0.4.0",
@@ -50,6 +56,9 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"ipmapper.data" = ["prefixes.bin.gz"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
