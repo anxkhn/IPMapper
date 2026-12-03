@@ -4,7 +4,7 @@ import hashlib
 import json
 import shutil
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 import requests
@@ -43,7 +43,7 @@ def calculate_sha256(filepath):
     """Calculate SHA256 hash of a file."""
     hash_sha256 = hashlib.sha256()
     with open(filepath, "rb") as f:
-        for chunk in iter(lambda: f.read(4096), b""):
+        for chunk in iter(lambda: f.read(65536), b""):
             hash_sha256.update(chunk)
     return hash_sha256.hexdigest()
 
@@ -55,21 +55,23 @@ class DataFetcher:
     RETRY_BACKOFF = 1.0
     TIMEOUT = (10, 60)
     MAX_WORKERS = 5
-    CHUNK_SIZE = 8192
+    CHUNK_SIZE = 16384
+    USER_AGENT = "ipmapper/1.3.0 (+https://github.com/anxkhn/IPMapper)"
 
     def __init__(self, data_dir=None):
         if data_dir is None:
             data_dir = Path.home() / ".ipmapper"
 
         self.data_dir = Path(data_dir)
-        self.data_dir.mkdir(exist_ok=True)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
         self.raw_dir = self.data_dir / "raw"
-        self.raw_dir.mkdir(exist_ok=True)
+        self.raw_dir.mkdir(parents=True, exist_ok=True)
         self.processed_dir = self.data_dir / "processed"
-        self.processed_dir.mkdir(exist_ok=True)
+        self.processed_dir.mkdir(parents=True, exist_ok=True)
 
     def _create_session(self):
         session = requests.Session()
+        session.headers.update({"User-Agent": self.USER_AGENT})
         retry = Retry(
             total=self.MAX_RETRIES,
             backoff_factor=self.RETRY_BACKOFF,
@@ -82,81 +84,104 @@ class DataFetcher:
         return session
 
     def _download_file(self, session, url, filepath, description=None, resume=True):
-        """Download a file with progress bar, retry, and resume support."""
+        """Download a file atomically with progress bar, retry, and resume support."""
+        part_path = filepath.with_name(filepath.name + ".part")
         resume_header = {}
         mode = "wb"
         existing_size = 0
 
-        if resume and filepath.exists():
-            existing_size = filepath.stat().st_size
-            resume_header = {"Range": f"bytes={existing_size}-"}
-            mode = "ab"
+        if not resume and part_path.exists():
+            part_path.unlink()
+
+        if resume and part_path.exists():
+            existing_size = part_path.stat().st_size
+            if existing_size > 0:
+                resume_header = {"Range": f"bytes={existing_size}-"}
+                mode = "ab"
 
         try:
-            response = session.get(
-                url, stream=True, headers=resume_header, timeout=self.TIMEOUT
-            )
+            with session.get(
+                url,
+                stream=True,
+                headers=resume_header,
+                timeout=self.TIMEOUT,
+                verify=True,
+            ) as response:
+                if response.status_code == 416 and part_path.exists():
+                    part_path.replace(filepath)
+                    return True
 
-            if response.status_code == 416:
-                return True
+                if response.status_code == 206:
+                    total_size = existing_size + int(
+                        response.headers.get("content-length", 0)
+                    )
+                elif response.status_code == 200:
+                    existing_size = 0
+                    mode = "wb"
+                    total_size = int(response.headers.get("content-length", 0))
+                else:
+                    response.raise_for_status()
+                    total_size = 0
 
-            if response.status_code == 206:
-                total_size = existing_size + int(
-                    response.headers.get("content-length", 0)
-                )
-            elif response.status_code == 200:
-                existing_size = 0
-                mode = "wb"
-                total_size = int(response.headers.get("content-length", 0))
-            else:
-                response.raise_for_status()
-                total_size = 0
+                desc = description or f"Downloading {filepath.name}"
+                with (
+                    open(part_path, mode) as f,
+                    tqdm(
+                        desc=desc,
+                        total=total_size or None,
+                        initial=existing_size,
+                        unit="B",
+                        unit_scale=True,
+                        unit_divisor=1024,
+                    ) as pbar,
+                ):
+                    for chunk in response.iter_content(chunk_size=self.CHUNK_SIZE):
+                        if chunk:
+                            f.write(chunk)
+                            pbar.update(len(chunk))
 
-            desc = description or f"Downloading {filepath.name}"
-            with (
-                open(filepath, mode) as f,
-                tqdm(
-                    desc=desc,
-                    total=total_size,
-                    initial=existing_size,
-                    unit="B",
-                    unit_scale=True,
-                    unit_divisor=1024,
-                ) as pbar,
-            ):
-                for chunk in response.iter_content(chunk_size=self.CHUNK_SIZE):
-                    if chunk:
-                        f.write(chunk)
-                        pbar.update(len(chunk))
-
+            part_path.replace(filepath)
             return True
 
         except requests.exceptions.RequestException:
-            if filepath.exists() and mode == "wb":
-                filepath.unlink()
+            if part_path.exists() and mode == "wb":
+                part_path.unlink()
             raise
 
-    def _download_single(self, session, rir_name, urls, filepath, force=False):
-        """Download a single RIR file with fallback support."""
-        if not force and filepath.exists():
+    def _download_single(self, rir_name, urls, filepath, force=False):
+        """Download a single RIR file with fallback support using a dedicated session."""
+        if not force and filepath.exists() and filepath.stat().st_size > 0:
             return {
                 "rir": rir_name,
                 "status": "skipped",
+                "url": urls[0],
                 "message": rir_name.upper() + " data already exists",
             }
 
+        part_path = filepath.with_name(filepath.name + ".part")
+        if force and part_path.exists():
+            part_path.unlink()
+
+        session = self._create_session()
         last_error = None
-        for try_url in urls:
-            try:
-                self._download_file(
-                    session, try_url, filepath, "Downloading " + rir_name.upper()
-                )
-                return {"rir": rir_name, "status": "success", "url": try_url}
-            except requests.exceptions.RequestException as e:
-                last_error = e
-                if filepath.exists():
-                    filepath.unlink()
-                continue
+        try:
+            for try_url in urls:
+                try:
+                    self._download_file(
+                        session,
+                        try_url,
+                        filepath,
+                        "Downloading " + rir_name.upper(),
+                        resume=not force,
+                    )
+                    return {"rir": rir_name, "status": "success", "url": try_url}
+                except requests.exceptions.RequestException as e:
+                    last_error = e
+                    if part_path.exists():
+                        part_path.unlink()
+                    continue
+        finally:
+            session.close()
 
         return {
             "rir": rir_name,
@@ -174,14 +199,15 @@ class DataFetcher:
             dict: Metadata about downloaded files
         """
         metadata = {
-            "download_timestamp": datetime.utcnow().isoformat() + "Z",
+            "download_timestamp": datetime.now(UTC)
+            .isoformat()
+            .replace("+00:00", "Z"),
             "sources": {},
             "files": {},
         }
 
         print("Downloading RIR delegated files...")
 
-        session = self._create_session()
         results = {}
 
         with ThreadPoolExecutor(max_workers=self.MAX_WORKERS) as executor:
@@ -189,7 +215,7 @@ class DataFetcher:
             for rir_name, urls in RIR_SOURCES.items():
                 filepath = self.raw_dir / f"delegated-{rir_name}-extended-latest"
                 future = executor.submit(
-                    self._download_single, session, rir_name, urls, filepath, force
+                    self._download_single, rir_name, urls, filepath, force
                 )
                 futures[future] = rir_name
 
@@ -220,9 +246,10 @@ class DataFetcher:
 
             file_size = filepath.stat().st_size
             file_hash = calculate_sha256(filepath)
+            used_url = results.get(rir_name, {}).get("url") or rir_urls[0]
 
             metadata["sources"][rir_name] = {
-                "url": rir_urls[0],
+                "url": used_url,
                 "file_path": str(filepath),
                 "file_size": file_size,
                 "sha256": file_hash,
@@ -233,11 +260,16 @@ class DataFetcher:
                 f"  {rir_name.upper()}: {file_size:,} bytes (SHA256: {hash_preview}...)"
             )
 
-        metadata_file = self.data_dir / "download_metadata.json"
-        with open(metadata_file, "w", encoding="utf-8") as f:
-            json.dump(metadata, f, indent=2)
+        if not metadata["sources"]:
+            raise RuntimeError("Failed to download any RIR data files.")
 
-        print("\nAll RIR data downloaded successfully")
+        metadata_file = self.data_dir / "download_metadata.json"
+        tmp_meta = metadata_file.with_suffix(".json.tmp")
+        with open(tmp_meta, "w", encoding="utf-8") as f:
+            json.dump(metadata, f, indent=2)
+        tmp_meta.replace(metadata_file)
+
+        print("\nRIR data download complete")
         print("Data stored in: " + str(self.data_dir))
 
         return metadata

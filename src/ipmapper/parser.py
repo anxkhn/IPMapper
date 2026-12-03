@@ -3,11 +3,14 @@
 import ipaddress
 import warnings
 from collections import defaultdict, namedtuple
+from datetime import date as date_type
 from datetime import datetime
 
 RIREntry = namedtuple(
     "RIREntry", ["registry", "cc", "type", "start", "value", "date", "status", "prefix"]
 )
+
+_MAX_IPV4 = 0xFFFFFFFF
 
 
 class RIRParser:
@@ -18,49 +21,29 @@ class RIRParser:
         self.valid_types = {"ipv4", "ipv6"}
 
     def _ipv4_to_cidrs(self, start_ip, count):
-        """Convert IPv4 start address and count to CIDR blocks."""
+        """Convert IPv4 start address and count to minimal CIDR blocks."""
         try:
+            if not isinstance(count, int) or isinstance(count, bool) or count <= 0:
+                return []
             start = ipaddress.IPv4Address(start_ip)
             start_int = int(start)
             end_int = start_int + count - 1
-
-            cidrs = []
-            current = start_int
-
-            while current <= end_int:
-                max_block_size = 1
-                while (
-                    current % (max_block_size * 2) == 0
-                    and current + max_block_size * 2 - 1 <= end_int
-                ):
-                    max_block_size *= 2
-
-                prefix_len = 32 - (max_block_size - 1).bit_length()
-                if max_block_size == 1:
-                    prefix_len = 32
-
-                cidr = ipaddress.IPv4Network(
-                    f"{ipaddress.IPv4Address(current)}/{prefix_len}"
-                )
-                cidrs.append(cidr)
-                current += max_block_size
-
-            return cidrs
-
+            if end_int > _MAX_IPV4:
+                return []
+            end = ipaddress.IPv4Address(end_int)
+            return list(ipaddress.summarize_address_range(start, end))
         except (ValueError, TypeError) as e:
-            print(
-                "Error converting IPv4 " + start_ip + "/" + str(count) + ": " + str(e)
-            )
+            warnings.warn(f"Error converting IPv4 {start_ip}/{count}: {e}")
             return []
 
     def _parse_date(self, date_field):
         """Parse date field from RIR file."""
         try:
-            if date_field and date_field.isdigit():
+            if date_field and date_field.isdigit() and len(date_field) == 8:
                 return datetime.strptime(date_field, "%Y%m%d").date()
-            return datetime(1900, 1, 1).date()
+            return date_type(1900, 1, 1)
         except ValueError:
-            return datetime(1900, 1, 1).date()
+            return date_type(1900, 1, 1)
 
     def _parse_line(self, line, registry):
         """Parse a single line from RIR file."""
@@ -73,50 +56,54 @@ class RIRParser:
         if len(parts) < 7:
             return None
 
-        _, cc, type_field, start, value, date_field, status = parts[:7]
+        _, cc, type_field, start, value, date_field, status = (
+            p.strip() for p in parts[:7]
+        )
 
         if type_field not in self.valid_types or status not in self.valid_statuses:
             return None
 
-        date = self._parse_date(date_field)
+        if len(cc) != 2 or not cc.isascii() or not cc.isalpha():
+            return None
+
+        parsed_date = self._parse_date(date_field)
 
         prefixes = []
         if type_field == "ipv4":
             try:
                 count = int(value)
                 prefixes = self._ipv4_to_cidrs(start, count)
+                if not prefixes:
+                    return None
             except ValueError as e:
-                warnings.warn(
-                    "Failed to parse IPv4 " + start + "/" + value + ": " + str(e)
-                )
+                warnings.warn(f"Failed to parse IPv4 {start}/{value}: {e}")
                 return None
 
         elif type_field == "ipv6":
             try:
                 prefix_len = int(value)
-                prefix = ipaddress.IPv6Network(f"{start}/{prefix_len}")
+                if not 0 <= prefix_len <= 128:
+                    return None
+                prefix = ipaddress.IPv6Network(f"{start}/{prefix_len}", strict=False)
                 prefixes = [prefix]
             except ValueError as e:
-                warnings.warn(
-                    "Failed to parse IPv6 " + start + "/" + value + ": " + str(e)
-                )
+                warnings.warn(f"Failed to parse IPv6 {start}/{value}: {e}")
                 return None
 
-        entries = []
-        for prefix in prefixes:
-            entry = RIREntry(
+        cc_upper = cc.upper()
+        return [
+            RIREntry(
                 registry=registry,
-                cc=cc.upper(),
+                cc=cc_upper,
                 type=type_field,
                 start=start,
                 value=value,
-                date=date,
+                date=parsed_date,
                 status=status,
                 prefix=prefix,
             )
-            entries.append(entry)
-
-        return entries
+            for prefix in prefixes
+        ]
 
     def parse_file(self, filepath, registry):
         """Parse an RIR delegated file."""
@@ -133,12 +120,7 @@ class RIRParser:
                             entries.extend(parsed_entries)
                     except ValueError as e:
                         warnings.warn(
-                            "Error parsing line "
-                            + str(line_num)
-                            + " in "
-                            + registry
-                            + ": "
-                            + str(e)
+                            f"Error parsing line {line_num} in {registry}: {e}"
                         )
                         continue
 
@@ -176,7 +158,7 @@ class RIRParser:
                 deduplicated.append(group[0])
             else:
                 sorted_group = sorted(
-                    group, key=lambda x: (x.date, x.registry), reverse=True
+                    group, key=lambda x: (-x.date.toordinal(), x.registry)
                 )
 
                 country_codes = {entry.cc for entry in group}
@@ -199,7 +181,7 @@ class RIRParser:
             print(
                 "  Resolved "
                 + str(len(conflicts))
-                + " conflicts (chose most recent/lexicographically first)"
+                + " conflicts (chose most recent, then lexicographically first registry)"
             )
             for conflict in conflicts[:5]:
                 print(

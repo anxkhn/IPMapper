@@ -251,27 +251,36 @@ COUNTRY_DATA = {
     "ZA": {"name": "South Africa", "currency": "ZAR"},
     "ZM": {"name": "Zambia", "currency": "ZMW"},
     "ZW": {"name": "Zimbabwe", "currency": "ZWL"},
+    "EU": {"name": "European Union", "currency": "EUR"},
+    "AP": {"name": "Asia-Pacific", "currency": None},
+    "XK": {"name": "Kosovo", "currency": "EUR"},
 }
+
+
+def _normalize_cc(country_code):
+    if not isinstance(country_code, str):
+        return ""
+    return country_code.strip().upper()
 
 
 def get_country_name(country_code):
     """Get country name from ISO 3166-1 alpha-2 country code."""
-    country_code = country_code.upper()
-    return COUNTRY_DATA.get(country_code, {}).get("name", "Unknown")
+    code = _normalize_cc(country_code)
+    return COUNTRY_DATA.get(code, {}).get("name", "Unknown")
 
 
 def get_country_currency(country_code):
     """Get currency code from ISO 3166-1 alpha-2 country code."""
-    country_code = country_code.upper()
-    return COUNTRY_DATA.get(country_code, {}).get("currency", "Unknown")
+    code = _normalize_cc(country_code)
+    return COUNTRY_DATA.get(code, {}).get("currency", "Unknown")
 
 
 def get_country_info(country_code):
     """Get complete country information."""
-    country_code = country_code.upper()
-    data = COUNTRY_DATA.get(country_code, {})
+    code = _normalize_cc(country_code)
+    data = COUNTRY_DATA.get(code, {})
     return {
-        "code": country_code,
+        "code": code,
         "name": data.get("name", "Unknown"),
         "currency": data.get("currency", "Unknown"),
     }

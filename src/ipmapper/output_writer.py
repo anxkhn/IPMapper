@@ -2,13 +2,16 @@
 
 import csv
 import json
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 from mmdb_writer import MMDBWriter
 from netaddr import IPSet
 
+from .countries import get_country_info
 from .data_fetcher import calculate_sha256
+
+PACKAGE_VERSION = "1.3.0"
 
 
 class OutputWriter:
@@ -21,7 +24,15 @@ class OutputWriter:
             output_dir: Directory to write output files
         """
         self.output_dir = Path(output_dir)
-        self.output_dir.mkdir(exist_ok=True)
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+
+    def _write_csv_atomic(self, target_file, entries):
+        tmp_file = target_file.with_suffix(".csv.tmp")
+        with open(tmp_file, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            for prefix, cc in sorted(entries, key=lambda x: x[0].network_address):
+                writer.writerow([str(prefix), cc])
+        tmp_file.replace(target_file)
 
     def write_aggregated_csv_files(self, ipv4_agg_entries, ipv6_agg_entries):
         """Write only aggregated CSV files for performance."""
@@ -30,12 +41,7 @@ class OutputWriter:
         files_info = {}
 
         ipv4_agg_file = self.output_dir / "prefixes_ipv4_agg.csv"
-        with open(ipv4_agg_file, "w", newline="", encoding="utf-8") as f:
-            writer = csv.writer(f)
-            for prefix, cc in sorted(
-                ipv4_agg_entries, key=lambda x: x[0].network_address
-            ):
-                writer.writerow([str(prefix), cc])
+        self._write_csv_atomic(ipv4_agg_file, ipv4_agg_entries)
 
         files_info["prefixes_ipv4_agg.csv"] = {
             "path": str(ipv4_agg_file),
@@ -45,12 +51,7 @@ class OutputWriter:
         }
 
         ipv6_agg_file = self.output_dir / "prefixes_ipv6_agg.csv"
-        with open(ipv6_agg_file, "w", newline="", encoding="utf-8") as f:
-            writer = csv.writer(f)
-            for prefix, cc in sorted(
-                ipv6_agg_entries, key=lambda x: x[0].network_address
-            ):
-                writer.writerow([str(prefix), cc])
+        self._write_csv_atomic(ipv6_agg_file, ipv6_agg_entries)
 
         files_info["prefixes_ipv6_agg.csv"] = {
             "path": str(ipv6_agg_file),
@@ -69,6 +70,7 @@ class OutputWriter:
         print("Writing MMDB file...")
 
         mmdb_file = self.output_dir / "country.mmdb"
+        tmp_mmdb = mmdb_file.with_suffix(".mmdb.tmp")
 
         writer = MMDBWriter(
             ip_version=6,
@@ -80,22 +82,35 @@ class OutputWriter:
         total_entries = 0
 
         for prefix, country_code in ipv4_agg_entries:
+            info = get_country_info(country_code)
             network = IPSet([str(prefix)])
             writer.insert_network(
                 network,
-                {"country": {"iso_code": country_code}},
+                {
+                    "country": {
+                        "iso_code": country_code,
+                        "names": {"en": info["name"]},
+                    }
+                },
             )
             total_entries += 1
 
         for prefix, country_code in ipv6_agg_entries:
+            info = get_country_info(country_code)
             network = IPSet([str(prefix)])
             writer.insert_network(
                 network,
-                {"country": {"iso_code": country_code}},
+                {
+                    "country": {
+                        "iso_code": country_code,
+                        "names": {"en": info["name"]},
+                    }
+                },
             )
             total_entries += 1
 
-        writer.to_db_file(str(mmdb_file))
+        writer.to_db_file(str(tmp_mmdb))
+        tmp_mmdb.replace(mmdb_file)
 
         print("  MMDB written: " + str(total_entries) + " networks")
 
@@ -147,9 +162,11 @@ class OutputWriter:
         print("Writing metadata...")
 
         metadata = {
-            "generated_timestamp": datetime.utcnow().isoformat() + "Z",
+            "generated_timestamp": datetime.now(UTC)
+            .isoformat()
+            .replace("+00:00", "Z"),
             "generator": "ipmapper",
-            "version": "1.2.0",
+            "version": PACKAGE_VERSION,
             "license": "MIT",
             "description": "IP-to-country mapping derived from RIR delegated files",
             "sources": download_metadata.get("sources", {}),
@@ -176,8 +193,10 @@ class OutputWriter:
         metadata["note"] = "Only aggregated prefixes are stored for optimal performance"
 
         metadata_file = self.output_dir / "metadata.json"
-        with open(metadata_file, "w", encoding="utf-8") as f:
+        tmp_meta = metadata_file.with_suffix(".json.tmp")
+        with open(tmp_meta, "w", encoding="utf-8") as f:
             json.dump(metadata, f, indent=2)
+        tmp_meta.replace(metadata_file)
 
         files_info["metadata.json"] = {
             "path": str(metadata_file),

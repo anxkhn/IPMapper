@@ -1,5 +1,7 @@
 """Command-line interface for ipmapper."""
 
+import csv
+import io
 import json
 import sys
 import time
@@ -7,20 +9,22 @@ from pathlib import Path
 
 import click
 
+from . import __version__
 from .aggregator import PrefixAggregator
 from .data_fetcher import DataFetcher
-from .lookup import (
-    IPLookup,
-    get_country_code_for_ip,
-    get_country_currency_for_ip,
-    get_country_name_for_ip,
-)
+from .lookup import IPLookup
 from .output_writer import OutputWriter
 from .parser import RIRParser
 
 
+def _get_engine(data_dir=None):
+    if data_dir:
+        return IPLookup(Path(data_dir) / "processed")
+    return IPLookup()
+
+
 @click.group()
-@click.version_option(version="1.2.0")
+@click.version_option(version=__version__)
 def cli():
     """Fast offline IP-to-country lookup using RIR data."""
 
@@ -43,6 +47,9 @@ def update(force, mmdb, data_dir):
 
         click.echo("\nParsing RIR files...")
         rir_files = fetcher.get_data_files()
+        if not rir_files:
+            raise RuntimeError("No RIR files available to parse.")
+
         all_entries = parser.parse_all_files(rir_files)
 
         deduplicated_entries, conflicts = parser.deduplicate_entries(all_entries)
@@ -75,7 +82,7 @@ def update(force, mmdb, data_dir):
         click.echo(f"\nUpdate completed in {elapsed:.1f}s")
         click.echo(f"Data directory: {fetcher.data_dir}")
 
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, RuntimeError) as e:
         click.echo(f"Error: {e}", err=True)
         sys.exit(1)
 
@@ -91,19 +98,22 @@ def update(force, mmdb, data_dir):
 )
 @click.option("--country-name", is_flag=True, help="Include country names")
 @click.option("--currency", is_flag=True, help="Include currency codes")
+@click.option(
+    "--ip-version",
+    type=click.Choice(["ipv4", "ipv6"]),
+    default=None,
+    help="Restrict lookup to IPv4 or IPv6",
+)
 @click.option("--data-dir", type=click.Path(), help="Custom data directory")
-def lookup_cmd(ips, output_format, country_name, currency, data_dir):
+def lookup_cmd(ips, output_format, country_name, currency, ip_version, data_dir):
     """Look up country information for IP addresses."""
     try:
-        if data_dir:
-            lookup_engine = IPLookup(Path(data_dir) / "processed")
-        else:
-            lookup_engine = IPLookup()
+        lookup_engine = _get_engine(data_dir)
 
         results = []
         for ip in ips:
             try:
-                result = lookup_engine.lookup_full(ip)
+                result = lookup_engine.lookup_full(ip, ip_version=ip_version)
                 filtered_result = {
                     "ip": result["ip"],
                     "country_code": result["country_code"],
@@ -135,13 +145,16 @@ def _output_results(results, output_format):
 
 
 def _output_csv(results):
-    """Output results in CSV format."""
-    if results:
-        headers = list(results[0].keys())
-        click.echo(",".join(headers))
-        for result in results:
-            row = ",".join(str(result.get(h, "")) for h in headers)
-            click.echo(row)
+    """Output results in RFC 4180 CSV format."""
+    if not results:
+        return
+    headers = list(results[0].keys())
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(headers)
+    for result in results:
+        writer.writerow(["" if result.get(h) is None else result.get(h) for h in headers])
+    click.echo(buf.getvalue().rstrip("\n"))
 
 
 def _output_table(results):
@@ -176,7 +189,7 @@ def status(data_dir):
     try:
         fetcher = DataFetcher(data_dir)
 
-        click.echo("IPMap Status")
+        click.echo("IPMapper Status")
         click.echo("=" * 50)
 
         click.echo(f"Data directory: {fetcher.data_dir}")
@@ -216,10 +229,11 @@ def status(data_dir):
 
 @cli.command()
 @click.argument("ip")
-def country(ip):
+@click.option("--data-dir", type=click.Path(), help="Custom data directory")
+def country(ip, data_dir):
     """Get country name for an IP address."""
     try:
-        result = get_country_name_for_ip(ip)
+        result = _get_engine(data_dir).lookup_full(ip).get("country_name")
         click.echo(result or "Unknown")
     except ValueError as e:
         click.echo(f"Error: {e}", err=True)
@@ -228,10 +242,11 @@ def country(ip):
 
 @cli.command(name="country_code")
 @click.argument("ip")
-def country_code_cmd(ip):
+@click.option("--data-dir", type=click.Path(), help="Custom data directory")
+def country_code_cmd(ip, data_dir):
     """Get country code for an IP address."""
     try:
-        result = get_country_code_for_ip(ip)
+        result = _get_engine(data_dir).lookup_full(ip).get("country_code")
         click.echo(result or "Unknown")
     except ValueError as e:
         click.echo(f"Error: {e}", err=True)
@@ -240,10 +255,11 @@ def country_code_cmd(ip):
 
 @cli.command(name="currency")
 @click.argument("ip")
-def currency_cmd(ip):
+@click.option("--data-dir", type=click.Path(), help="Custom data directory")
+def currency_cmd(ip, data_dir):
     """Get currency for an IP address (shortcut)."""
     try:
-        result = get_country_currency_for_ip(ip)
+        result = _get_engine(data_dir).lookup_full(ip).get("currency")
         click.echo(result or "Unknown")
     except ValueError as e:
         click.echo(f"Error: {e}", err=True)

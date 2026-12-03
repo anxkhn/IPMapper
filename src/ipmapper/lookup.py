@@ -1,46 +1,97 @@
-"""Fast IP lookup using radix trees."""
+"""Fast IP lookup using binary radix tries."""
 
 import csv
 import ipaddress
 import json
+import logging
+import threading
 from pathlib import Path
 
 from .countries import get_country_info
 
+logger = logging.getLogger(__name__)
+
 
 class RadixNode:
-    """Node in a radix tree for IP prefix lookups."""
+    """Memory-efficient iterative binary trie node for IP prefix lookups."""
+
+    __slots__ = ("data", "left", "right")
 
     def __init__(self):
-        self.children = {}
+        self.left = None
+        self.right = None
         self.data = None
-        self.is_terminal = False
 
     def insert(self, prefix_bits, country_code, depth=0):
-        """Insert a prefix into the radix tree."""
-        if depth == len(prefix_bits):
-            self.data = country_code
-            self.is_terminal = True
-            return
-
-        bit = prefix_bits[depth]
-        if bit not in self.children:
-            self.children[bit] = RadixNode()
-
-        self.children[bit].insert(prefix_bits, country_code, depth + 1)
+        """Insert a bit-string prefix into the trie iteratively."""
+        node = self
+        for bit in prefix_bits[depth:]:
+            if bit == "0":
+                nxt = node.left
+                if nxt is None:
+                    nxt = RadixNode()
+                    node.left = nxt
+                node = nxt
+            elif bit == "1":
+                nxt = node.right
+                if nxt is None:
+                    nxt = RadixNode()
+                    node.right = nxt
+                node = nxt
+            else:
+                raise ValueError(f"Invalid bit character in prefix: {bit!r}")
+        node.data = country_code
 
     def lookup(self, ip_bits, depth=0):
-        """Look up an IP address in the radix tree."""
-        best_match = self.data if self.is_terminal else None
+        """Look up a bit-string IP address using longest prefix match."""
+        node = self
+        best_match = node.data
+        for bit in ip_bits[depth:]:
+            if bit == "0":
+                node = node.left
+            elif bit == "1":
+                node = node.right
+            else:
+                break
+            if node is None:
+                break
+            if node.data is not None:
+                best_match = node.data
+        return best_match
 
-        if depth >= len(ip_bits) or not self.children:
-            return best_match
+    def insert_int(self, network_int, prefix_len, total_bits, country_code):
+        """Insert a prefix directly using integer bit shifts (no string allocation)."""
+        node = self
+        shift = total_bits - 1
+        end_shift = total_bits - prefix_len
+        while shift >= end_shift:
+            if (network_int >> shift) & 1:
+                nxt = node.right
+                if nxt is None:
+                    nxt = RadixNode()
+                    node.right = nxt
+                node = nxt
+            else:
+                nxt = node.left
+                if nxt is None:
+                    nxt = RadixNode()
+                    node.left = nxt
+                node = nxt
+            shift -= 1
+        node.data = country_code
 
-        bit = ip_bits[depth]
-        if bit in self.children:
-            child_result = self.children[bit].lookup(ip_bits, depth + 1)
-            return child_result if child_result is not None else best_match
-
+    def lookup_int(self, ip_int, total_bits):
+        """Look up an IP integer using longest prefix match."""
+        node = self
+        best_match = node.data
+        shift = total_bits - 1
+        while shift >= 0:
+            node = node.right if ((ip_int >> shift) & 1) else node.left
+            if node is None:
+                break
+            if node.data is not None:
+                best_match = node.data
+            shift -= 1
         return best_match
 
 
@@ -61,12 +112,13 @@ class IPLookup:
         self.ipv6_tree = RadixNode()
         self.metadata = {}
         self.loaded = False
+        self._lock = threading.Lock()
 
     def _ip_to_bits(self, ip):
         """Convert IP address to binary string."""
         if isinstance(ip, str):
             try:
-                ip = ipaddress.ip_address(ip)
+                ip = ipaddress.ip_address(ip.strip())
             except ValueError as exc:
                 raise ValueError(f"Invalid IP address: {ip}") from exc
 
@@ -82,118 +134,157 @@ class IPLookup:
             prefix = ipaddress.ip_network(prefix)
 
         network_int = int(prefix.network_address)
-        if isinstance(prefix, ipaddress.IPv4Network):
-            total_bits = 32
-        else:
-            total_bits = 128
-
+        total_bits = 32 if isinstance(prefix, ipaddress.IPv4Network) else 128
         binary = format(network_int, f"0{total_bits}b")
         return binary[: prefix.prefixlen]
 
     def load_data(self):
         """Load processed data into radix trees."""
-        ipv4_file = self.data_dir / "prefixes_ipv4_agg.csv"
-        ipv6_file = self.data_dir / "prefixes_ipv6_agg.csv"
-        metadata_file = self.data_dir / "metadata.json"
+        with self._lock:
+            ipv4_file = self.data_dir / "prefixes_ipv4_agg.csv"
+            ipv6_file = self.data_dir / "prefixes_ipv6_agg.csv"
+            metadata_file = self.data_dir / "metadata.json"
 
-        if not ipv4_file.exists() or not ipv6_file.exists():
-            print(
-                f"Data files not found in {self.data_dir}. "
-                "Run 'ipmapper update' to download and process data."
-            )
-            return False
+            if not ipv4_file.exists() or not ipv6_file.exists():
+                logger.warning(
+                    "Data files not found in %s. Run 'ipmapper update' to download and process data.",
+                    self.data_dir,
+                )
+                return False
 
-        if metadata_file.exists():
-            with open(metadata_file, encoding="utf-8") as f:
-                self.metadata = json.load(f)
+            ipv4_tree = RadixNode()
+            ipv6_tree = RadixNode()
+            metadata = {}
 
-        self._load_ipv4_data(ipv4_file)
-        self._load_ipv6_data(ipv6_file)
+            if metadata_file.exists():
+                with open(metadata_file, encoding="utf-8") as f:
+                    metadata = json.load(f)
 
-        self.loaded = True
-        return True
+            self._load_ipv4_data(ipv4_file, ipv4_tree)
+            self._load_ipv6_data(ipv6_file, ipv6_tree)
 
-    def _load_ipv4_data(self, ipv4_file):
+            self.ipv4_tree = ipv4_tree
+            self.ipv6_tree = ipv6_tree
+            self.metadata = metadata
+            self.loaded = True
+            return True
+
+    def _load_ipv4_data(self, ipv4_file, tree=None):
         """Load IPv4 prefix data from CSV file."""
+        target = tree if tree is not None else self.ipv4_tree
         with open(ipv4_file, "r", encoding="utf-8") as f:
             reader = csv.reader(f)
             for row in reader:
                 if len(row) >= 2:
-                    prefix_str, country_code = row[0], row[1]
+                    prefix_str, country_code = row[0].strip(), row[1].strip()
+                    if not prefix_str or not country_code:
+                        continue
                     try:
-                        prefix = ipaddress.IPv4Network(prefix_str)
-                        prefix_bits = self._prefix_to_bits(prefix)
-                        self.ipv4_tree.insert(prefix_bits, country_code.upper())
+                        prefix = ipaddress.IPv4Network(prefix_str, strict=False)
+                        target.insert_int(
+                            int(prefix.network_address),
+                            prefix.prefixlen,
+                            32,
+                            country_code.upper(),
+                        )
                     except (ValueError, TypeError) as e:
-                        print(f"Warning: Failed to load IPv4 {prefix_str}: {e}")
+                        logger.warning("Failed to load IPv4 %s: %s", prefix_str, e)
 
-    def _load_ipv6_data(self, ipv6_file):
+    def _load_ipv6_data(self, ipv6_file, tree=None):
         """Load IPv6 prefix data from CSV file."""
+        target = tree if tree is not None else self.ipv6_tree
         with open(ipv6_file, "r", encoding="utf-8") as f:
             reader = csv.reader(f)
             for row in reader:
                 if len(row) >= 2:
-                    prefix_str, country_code = row[0], row[1]
+                    prefix_str, country_code = row[0].strip(), row[1].strip()
+                    if not prefix_str or not country_code:
+                        continue
                     try:
-                        prefix = ipaddress.IPv6Network(prefix_str)
-                        prefix_bits = self._prefix_to_bits(prefix)
-                        self.ipv6_tree.insert(prefix_bits, country_code.upper())
+                        prefix = ipaddress.IPv6Network(prefix_str, strict=False)
+                        target.insert_int(
+                            int(prefix.network_address),
+                            prefix.prefixlen,
+                            128,
+                            country_code.upper(),
+                        )
                     except (ValueError, TypeError) as e:
-                        print(f"Warning: Failed to load IPv6 {prefix_str}: {e}")
+                        logger.warning("Failed to load IPv6 %s: %s", prefix_str, e)
 
     def lookup_ip(self, ip, ip_version=None):
         """Look up country code for an IP address."""
-        if not self.loaded:
-            if not self.load_data():
-                return None
-
-        try:
-            ip_obj = ipaddress.ip_address(ip)
-        except ValueError:
-            print(f"Invalid IP address: {ip}")
+        if not self.loaded and not self.load_data():
             return None
 
-        ip_bits = self._ip_to_bits(ip_obj)
-
-        if ip_version == "ipv4" or (
-            ip_version is None and isinstance(ip_obj, ipaddress.IPv4Address)
+        if ip is None or not isinstance(
+            ip, (str, ipaddress.IPv4Address, ipaddress.IPv6Address)
         ):
-            return self.ipv4_tree.lookup(ip_bits)
-        if ip_version == "ipv6" or (
-            ip_version is None and isinstance(ip_obj, ipaddress.IPv6Address)
-        ):
-            return self.ipv6_tree.lookup(ip_bits)
+            return None
 
-        print(f"Invalid IP version hint: {ip_version}")
+        if ip_version is not None and ip_version not in ("ipv4", "ipv6"):
+            logger.warning("Invalid IP version hint: %s", ip_version)
+            return None
+
+        try:
+            ip_obj = (
+                ipaddress.ip_address(ip.strip()) if isinstance(ip, str) else ip
+            )
+        except ValueError:
+            logger.debug("Invalid IP address: %s", ip)
+            return None
+
+        if isinstance(ip_obj, ipaddress.IPv4Address):
+            if ip_version == "ipv6":
+                return None
+            return self.ipv4_tree.lookup_int(int(ip_obj), 32)
+
+        if isinstance(ip_obj, ipaddress.IPv6Address):
+            if ip_version == "ipv4":
+                if ip_obj.ipv4_mapped is not None:
+                    return self.ipv4_tree.lookup_int(int(ip_obj.ipv4_mapped), 32)
+                return None
+            result = self.ipv6_tree.lookup_int(int(ip_obj), 128)
+            if result is None and ip_version is None and ip_obj.ipv4_mapped is not None:
+                return self.ipv4_tree.lookup_int(int(ip_obj.ipv4_mapped), 32)
+            return result
+
         return None
 
     def lookup_full(self, ip, ip_version=None):
         """Look up complete information for an IP address."""
+        ip_str = ip.strip() if isinstance(ip, str) else str(ip)
         cc = self.lookup_ip(ip, ip_version)
         if cc:
             country_info = get_country_info(cc)
             return {
-                "ip": str(ip),
+                "ip": ip_str,
                 "country_code": cc,
                 "country_name": country_info["name"],
                 "currency": country_info["currency"],
             }
         return {
-            "ip": str(ip),
+            "ip": ip_str,
             "country_code": None,
             "country_name": None,
             "currency": None,
         }
 
+    def lookup_batch(self, ips, ip_version=None):
+        """Look up complete information for an iterable of IP addresses."""
+        return [self.lookup_full(ip, ip_version=ip_version) for ip in ips]
+
 
 _GLOBAL_LOOKUP = None
+_GLOBAL_LOCK = threading.Lock()
 
 
 def get_lookup():
     """Get or create global lookup instance."""
     global _GLOBAL_LOOKUP  # pylint: disable=global-statement
     if _GLOBAL_LOOKUP is None:
-        _GLOBAL_LOOKUP = IPLookup()
+        with _GLOBAL_LOCK:
+            if _GLOBAL_LOOKUP is None:
+                _GLOBAL_LOOKUP = IPLookup()
     return _GLOBAL_LOOKUP
 
 
