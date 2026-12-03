@@ -13,10 +13,26 @@ from .countries import get_country_info
 
 MAGIC = b"IPMP"
 FORMAT_VERSION = 1
+MAX_SNAPSHOT_BYTES = 256 * 1024 * 1024  # 256 MiB decompression cap
 _HEADER_STRUCT = struct.Struct("<4sHHIH")  # magic, version, flags, build_ts, n_cc
 _U32 = struct.Struct("<I")
 _MAX_V4 = 0xFFFFFFFF
 _MAX_V6_HI = 0xFFFFFFFFFFFFFFFF
+
+
+def decompress_snapshot_bytes(raw: bytes) -> bytes:
+    """Decompress gzipped snapshot bytes with a hard size cap against gzip bombs."""
+    if raw[:2] != b"\x1f\x8b":
+        if len(raw) > MAX_SNAPSHOT_BYTES:
+            raise ValueError("Snapshot exceeds maximum allowed size")
+        return raw
+    import io
+
+    with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as gz:
+        out = gz.read(MAX_SNAPSHOT_BYTES + 1)
+    if len(out) > MAX_SNAPSHOT_BYTES:
+        raise ValueError("Decompressed snapshot exceeds maximum allowed size")
+    return out
 
 
 def flatten_prefixes(entries, width):
@@ -32,13 +48,13 @@ def flatten_prefixes(entries, width):
     seen = {}
     for net, cc in entries:
         cc_clean = cc.strip().upper()
-        if not cc_clean:
+        if len(cc_clean) != 2 or not cc_clean.isascii() or not cc_clean.isalpha():
             continue
         start = int(net.network_address)
         plen = net.prefixlen
         if width == 64:
             if plen > 64:
-                raise ValueError(f"IPv6 prefix length > 64 not supported in 64-bit mode: {net}")
+                continue
             start >>= 64
         end = start | ((1 << (width - plen)) - 1) if plen < width else start
         key = (start, plen)
@@ -180,6 +196,8 @@ def build_index_from_entries(ipv4_entries, ipv6_entries, build_ts=None):
             idx = cc_to_idx.get(code)
             if idx is None:
                 idx = len(cc_table)
+                if idx > 255:
+                    raise ValueError("More than 255 distinct country codes in snapshot")
                 cc_to_idx[code] = idx
                 cc_table.append(code)
             remap.append(idx)
@@ -242,6 +260,8 @@ def deserialize_snapshot(data: bytes) -> IntervalIndex:
         raise ValueError(f"Invalid snapshot magic: {magic!r}")
     if version != FORMAT_VERSION:
         raise ValueError(f"Unsupported snapshot version: {version}")
+    if n_cc < 1 or n_cc > 256:
+        raise ValueError(f"Invalid country table size: {n_cc}")
 
     off = _HEADER_STRUCT.size
     cc_end = off + n_cc * 2
@@ -281,6 +301,13 @@ def deserialize_snapshot(data: bytes) -> IntervalIndex:
     off += s6_bytes
     cc6 = bytes(mv[off : off + n6])
 
+    if (cc4 and max(cc4) >= n_cc) or (cc6 and max(cc6) >= n_cc):
+        raise ValueError("Snapshot country index out of bounds")
+    if any(starts4[i] >= starts4[i + 1] for i in range(len(starts4) - 1)):
+        raise ValueError("Snapshot IPv4 starts are not strictly increasing")
+    if any(starts6_hi[i] >= starts6_hi[i + 1] for i in range(len(starts6_hi) - 1)):
+        raise ValueError("Snapshot IPv6 starts are not strictly increasing")
+
     return IntervalIndex(starts4, cc4, starts6_hi, cc6, cc_table, build_ts=build_ts)
 
 
@@ -294,12 +321,12 @@ def write_snapshot_gz(index: IntervalIndex, path) -> int:
 
 
 def load_snapshot_file(path) -> IntervalIndex:
-    """Load an IPMP snapshot from .bin or .bin.gz."""
+    """Load an IPMP snapshot from .bin or .bin.gz with decompression cap."""
     with open(path, "rb") as f:
-        raw = f.read()
-    if raw[:2] == b"\x1f\x8b":
-        raw = gzip.decompress(raw)
-    return deserialize_snapshot(raw)
+        raw = f.read(MAX_SNAPSHOT_BYTES + 1)
+    if len(raw) > MAX_SNAPSHOT_BYTES:
+        raise ValueError("Snapshot file exceeds maximum allowed size")
+    return deserialize_snapshot(decompress_snapshot_bytes(raw))
 
 
 def parse_csv_entries(ipv4_file, ipv6_file):

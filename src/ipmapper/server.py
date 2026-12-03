@@ -30,20 +30,32 @@ def _validate_literal_ip(raw: str) -> str:
 
 
 class BoundedHTTPServer(HTTPServer):
-    """HTTPServer dispatching requests onto a bounded ThreadPoolExecutor."""
+    """HTTPServer dispatching requests onto a bounded ThreadPoolExecutor with queue cap."""
 
     allow_reuse_address = True
 
     def __init__(self, server_address, handler_cls, engine: IPLookup, max_workers: int = DEFAULT_WORKERS):
+        if ":" in server_address[0]:
+            import socket
+
+            self.address_family = socket.AF_INET6
         super().__init__(server_address, handler_cls)
         self.engine = engine
         self.started_at = time.time()
         self._stats_lock = threading.Lock()
         self.stats = {"requests": 0, "lookups": 0, "errors": 0}
         self._pool = ThreadPoolExecutor(max_workers=max_workers)
+        self._slots = threading.BoundedSemaphore(max_workers * 4)
 
     def process_request(self, request, client_address):
-        self._pool.submit(self._handle_threaded, request, client_address)
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            self._pool.submit(self._handle_threaded, request, client_address)
+        except RuntimeError:
+            self._slots.release()
+            self.shutdown_request(request)
 
     def _handle_threaded(self, request, client_address):
         try:
@@ -53,6 +65,7 @@ class BoundedHTTPServer(HTTPServer):
             pass
         finally:
             self.shutdown_request(request)
+            self._slots.release()
 
     def server_close(self):
         super().server_close()
@@ -64,6 +77,10 @@ class BoundedHTTPServer(HTTPServer):
             self.stats["lookups"] += lookups
             if error:
                 self.stats["errors"] += 1
+
+    def snapshot_stats(self):
+        with self._stats_lock:
+            return dict(self.stats)
 
 
 class IPMapperHandler(BaseHTTPRequestHandler):
@@ -114,6 +131,7 @@ class IPMapperHandler(BaseHTTPRequestHandler):
         if path == "/stats":
             self.server.record()
             idx = self.server.engine.index
+            snap = self.server.snapshot_stats()
             self._send_json(
                 HTTPStatus.OK,
                 {
@@ -121,9 +139,9 @@ class IPMapperHandler(BaseHTTPRequestHandler):
                     "source": self.server.engine.dataset_source,
                     "ipv4_runs": idx.ipv4_runs if idx else 0,
                     "ipv6_runs": idx.ipv6_runs if idx else 0,
-                    "requests": self.server.stats["requests"],
-                    "lookups": self.server.stats["lookups"],
-                    "errors": self.server.stats["errors"],
+                    "requests": snap["requests"],
+                    "lookups": snap["lookups"],
+                    "errors": snap["errors"],
                 },
             )
             return
@@ -176,14 +194,14 @@ class IPMapperHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.LENGTH_REQUIRED, {"error": "Single Content-Length header required"})
             return
 
-        try:
-            length = int(cl_values[0])
-        except ValueError:
+        cl_raw = cl_values[0].strip()
+        if not cl_raw or not cl_raw.isascii() or not cl_raw.isdigit():
             self.server.record(error=True)
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid Content-Length"})
             return
 
-        if length < 0 or length > MAX_BODY_BYTES:
+        length = int(cl_raw)
+        if length > MAX_BODY_BYTES:
             self.server.record(error=True)
             self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "Request body too large"})
             return
@@ -195,9 +213,14 @@ class IPMapperHandler(BaseHTTPRequestHandler):
             return
 
         raw_body = self.rfile.read(length)
+        if len(raw_body) != length:
+            self.server.record(error=True)
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Truncated request body"})
+            return
+
         try:
             payload = json.loads(raw_body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
             self.server.record(error=True)
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body"})
             return

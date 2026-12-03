@@ -1,7 +1,6 @@
 """Fast offline IP-to-country lookup using disjoint sorted interval arrays and binary snapshots."""
 
 import csv
-import gzip
 import importlib.resources
 import ipaddress
 import json
@@ -12,6 +11,7 @@ from pathlib import Path
 
 from .snapshot import (
     build_index_from_entries,
+    decompress_snapshot_bytes,
     deserialize_snapshot,
     load_snapshot_file,
     parse_csv_entries,
@@ -190,7 +190,7 @@ class IPLookup:
             res = importlib.resources.files("ipmapper.data").joinpath("prefixes.bin.gz")
             if not res.is_file():
                 return None
-            raw = gzip.decompress(res.read_bytes())
+            raw = decompress_snapshot_bytes(res.read_bytes())
             return deserialize_snapshot(raw)
         except (ModuleNotFoundError, FileNotFoundError, OSError, ValueError) as exc:
             logger.debug("Bundled snapshot unavailable: %s", exc)

@@ -102,7 +102,10 @@ class DataFetcher:
                 verify=True,
             ) as response:
                 response.raise_for_status()
-                total_size = int(response.headers.get("content-length", 0) or 0)
+                try:
+                    total_size = int(response.headers.get("content-length", 0) or 0)
+                except ValueError:
+                    total_size = 0
                 if total_size > MAX_DOWNLOAD_BYTES:
                     raise requests.exceptions.RequestException("Remote file exceeds size cap")
 
@@ -227,8 +230,12 @@ class DataFetcher:
             }
             print(f"  {rir_name.upper()}: {file_size:,} bytes (SHA256: {file_hash[:16]}...)")
 
-        if not metadata["sources"]:
-            raise RuntimeError("Failed to download any RIR data files.")
+        if len(metadata["sources"]) < len(RIR_SOURCES):
+            missing = sorted(set(RIR_SOURCES.keys()) - set(metadata["sources"].keys()))
+            raise RuntimeError(
+                f"Incomplete RIR download (missing: {', '.join(missing)}). "
+                "Existing processed dataset was not overwritten."
+            )
 
         metadata_file = self.data_dir / "download_metadata.json"
         with tempfile.NamedTemporaryFile(

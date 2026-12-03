@@ -40,10 +40,13 @@ class OutputWriter:
         """Write aggregated CSV files and the fast binary snapshot."""
         print("Writing aggregated CSV and binary snapshot files...")
 
+        # Build index in memory first so any validation error leaves disk untouched
+        index = build_index_from_entries(ipv4_agg_entries, ipv6_agg_entries)
         files_info = {}
 
         ipv4_agg_file = self.output_dir / "prefixes_ipv4_agg.csv"
         self._write_csv_atomic(ipv4_agg_file, ipv4_agg_entries)
+        ipv4_agg_file.chmod(0o644)
         files_info["prefixes_ipv4_agg.csv"] = {
             "path": str(ipv4_agg_file),
             "size": ipv4_agg_file.stat().st_size,
@@ -53,6 +56,7 @@ class OutputWriter:
 
         ipv6_agg_file = self.output_dir / "prefixes_ipv6_agg.csv"
         self._write_csv_atomic(ipv6_agg_file, ipv6_agg_entries)
+        ipv6_agg_file.chmod(0o644)
         files_info["prefixes_ipv6_agg.csv"] = {
             "path": str(ipv6_agg_file),
             "size": ipv6_agg_file.stat().st_size,
@@ -60,15 +64,14 @@ class OutputWriter:
             "count": len(ipv6_agg_entries),
         }
 
-        # Build and write compact gzipped binary snapshot
         snap_file = self.output_dir / "prefixes.bin.gz"
-        index = build_index_from_entries(ipv4_agg_entries, ipv6_agg_entries)
         with tempfile.NamedTemporaryFile(
             dir=self.output_dir, prefix=".snap-", suffix=".tmp", delete=False
         ) as tmp:
             tmp_snap = Path(tmp.name)
         try:
             snap_size = write_snapshot_gz(index, tmp_snap)
+            tmp_snap.chmod(0o644)
             tmp_snap.replace(snap_file)
         except Exception:
             if tmp_snap.exists():

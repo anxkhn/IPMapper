@@ -139,35 +139,50 @@ def import_bundle(bundle_zip, data_dir=None) -> dict:
             raise ValueError("Bundle is missing manifest.json")
 
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if manifest.get("schema_version") != 1:
-            raise ValueError(f"Unsupported bundle schema_version: {manifest.get('schema_version')}")
+        schema_ver = manifest.get("schema_version")
+        if type(schema_ver) is not int or schema_ver != 1:
+            raise ValueError(f"Unsupported bundle schema_version: {schema_ver}")
 
         files_meta = manifest.get("files", {})
         if not isinstance(files_meta, dict) or not files_meta:
             raise ValueError("Bundle manifest lists no files")
 
+        # Every non-manifest archive member must be listed in manifest["files"]
+        extra_members = (seen_names - {"manifest.json"}) - set(files_meta.keys())
+        if extra_members:
+            raise ValueError(f"Unmanifested ZIP members: {sorted(extra_members)}")
+
         for name, meta in files_meta.items():
             if name not in ALLOWED_MEMBERS or name == "manifest.json":
                 raise ValueError(f"Invalid manifest file entry: {name}")
+            if not isinstance(meta, dict):
+                raise ValueError(f"Invalid manifest metadata for {name}")  # noqa: TRY004
             fp = staging / name
             if not fp.is_file():
                 raise ValueError(f"Manifest file missing from archive: {name}")
             if _sha256_file(fp) != meta.get("sha256"):
                 raise ValueError(f"SHA256 mismatch for {name}")
 
-        # Validate snapshot if included
-        snap_path = staging / "prefixes.bin.gz"
-        if snap_path.is_file():
-            load_snapshot_file(snap_path)
+        # Validate dataset presence based on manifest entries (not arbitrary staging files)
+        if "prefixes.bin.gz" in files_meta:
+            load_snapshot_file(staging / "prefixes.bin.gz")
         elif not (
-            (staging / "prefixes_ipv4_agg.csv").is_file()
-            and (staging / "prefixes_ipv6_agg.csv").is_file()
+            "prefixes_ipv4_agg.csv" in files_meta
+            and "prefixes_ipv6_agg.csv" in files_meta
         ):
-            raise ValueError("Bundle contains neither prefixes.bin.gz nor aggregated CSVs")
+            raise ValueError("Bundle manifest contains neither prefixes.bin.gz nor aggregated CSVs")
 
-        # Activate files into processed dir
+        # Activate files into processed dir and remove stale dataset files not in new manifest
         for name in files_meta:
-            (staging / name).replace(processed / name)
+            src_fp = staging / name
+            src_fp.chmod(0o644)
+            src_fp.replace(processed / name)
+
+        stale_candidates = (ALLOWED_MEMBERS - {"manifest.json"}) | {"prefixes.bin"}
+        for stale in stale_candidates - set(files_meta.keys()):
+            stale_fp = processed / stale
+            if stale_fp.is_file():
+                stale_fp.unlink()
 
         return manifest
     finally:
